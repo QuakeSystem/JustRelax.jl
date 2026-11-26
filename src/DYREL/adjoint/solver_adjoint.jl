@@ -135,10 +135,29 @@ function solve_DYREL_adjoint!(
         end
     end
     errV0 = momentum_residual_reference(ntuple(_ -> 0.0, dim), errV_seed)
+    warm_started = false
     if !isnothing(λ_start)
         foreach(copyto!, λ_unknowns, λ_start)
         # nodes prescribed in this solve are not unknowns
         foreach(zero_dirichlet!, (stokes_ad.λV.Vx, stokes_ad.λV.Vy), dirichlet)
+        # Keep the previous λ only if it is a better start than zero: its momentum residual must
+        # be below the reference of a cold start. A λ of another problem, e.g. from before a
+        # change of the velocity boxes, can be worse.
+        reset_adjoint_residuals!(stokes_ad, ni)
+        seed_observation!(observation)
+        adjoint_residual!(
+            stokes, stokes_ad, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, _di, ni,
+            dt, λ_relaxation, free_surface, viscosity_cutoff, linear_viscosity,
+            constitutive_scratch; update_material,
+        )
+        iter += 1
+        err_warm = maximum(relative_momentum_residual(momentum_norms(), errV0))
+        warm_started = err_warm < 1
+        warm_started || foreach(A -> fill!(A, 0), λ_unknowns)
+        verbose_PH && igg.me == 0 && @printf(
+            "warm start %s: momentum residual %1.3e of a cold start's\n",
+            warm_started ? "kept" : "rejected", err_warm,
+        )
     end
 
     # Momentum residual of (λV, λP) with the Schur correction, which the DR update kernel
@@ -304,6 +323,7 @@ function solve_DYREL_adjoint!(
     # keeps it at zero (its residual is zeroed); this guards against any drift of the inner solver.
     foreach(zero_dirichlet!, λV, dirichlet)
     stokes_ad.solver.iterations = iter
+    stokes_ad.solver.warm_started = warm_started
 
     # sensitivity evaluation
     compute_sensitivities!(

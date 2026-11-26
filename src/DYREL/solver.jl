@@ -154,8 +154,11 @@ fraction vanishes are eliminated rather than solved with air properties.
   the previous adjoint solve instead of zero, for repeated solves of the same step with
   slightly changed parameters, as between the iterations of an optimizer (after Glaide.jl). The
   stopping criterion stays relative to the residual at zero, so the result is the same as a cold
-  start to within `ϵ`; `stokes_ad.solver.iterations` holds the number of reverse sweeps of the
-  last solve. Keep one `stokes_ad` per warm-started step. Default: `false`.
+  start to within `ϵ`. One extra sweep checks the previous λ, which is kept only if its momentum
+  residual is below that of a cold start (it is not, e.g., after the velocity boxes changed);
+  `stokes_ad.solver.warm_started` tells which start was used and `stokes_ad.solver.iterations`
+  the number of reverse sweeps of the last solve. Keep one `stokes_ad` per warm-started step.
+  Default: `false`.
 - `observation`: Objective `J` of the adjoint solve, required with `adjoint = true`: a box
   `(; field, center, half_width)` with `J = Σ field` over the nodes inside it, or a weighted
   field `(; field, weights)` with `J = Σ weights · field` and `weights` of the size of the

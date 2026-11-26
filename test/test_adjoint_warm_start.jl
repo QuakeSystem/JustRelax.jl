@@ -81,7 +81,7 @@ end
 # velocity box. With `variational`, the variational solver with ϕ ≡ 1.
 function shear_adjoint(
         igg, stokes_ad; scale = 1.0, plastic = false, box_center = nothing, warm_start = false,
-        variational = false, nt = 2,
+        variational = false, nt = 2, observation = observation,
     )
     ni = (16, 16)
     grid = Geometry(ni, (1.0, 1.0); origin = (0.0, 0.0))
@@ -130,7 +130,10 @@ function shear_adjoint(
         out.converged || error("forward step $n did not converge")
     end
     gradient = [sum(Array(gradients[name].center)[k, :, :]) for name in (:G, :η) for k in 1:2]
-    return (; gradient, iterations = stokes_ad.solver.iterations, yielded = count(>(0), Array(stokes.λ)))
+    return (;
+        gradient, iterations = stokes_ad.solver.iterations,
+        warm_started = stokes_ad.solver.warm_started, yielded = count(>(0), Array(stokes.λ)),
+    )
 end
 
 agree(a, b; rtol = 1.0e-6) = maximum(abs.(a .- b)) ≤ rtol * maximum(abs, b)
@@ -146,8 +149,10 @@ agree(a, b; rtol = 1.0e-6) = maximum(abs.(a .- b)) ≤ rtol * maximum(abs, b)
         cold = run(stokes_ad)
         plastic && @test cold.yielded > 0
         @test cold.iterations > 0
+        @test !cold.warm_started
         # from the converged λ of the same problem there is little left to do
         same = run(stokes_ad; warm_start = true)
+        @test same.warm_started
         @test agree(same.gradient, cold.gradient)
         @test same.iterations < cold.iterations / 4
         # an optimizer step: the previous λ is a good start for slightly changed parameters
@@ -169,6 +174,21 @@ agree(a, b; rtol = 1.0e-6) = maximum(abs.(a .- b)) ≤ rtol * maximum(abs, b)
         @test agree(warm.gradient, cold.gradient)
     end
 
+    # The λ of an objective elsewhere leaves the residual seed_B − seed_A, larger than seed_B
+    # itself: the warm start is rejected and the solve starts cold.
+    @testset "rejected warm start, $(variational ? "variational" : "standard")" for variational in (false, true)
+        elsewhere = (; field = :Vx, center = (0.3, 0.3), half_width = (0.1, 0.1))
+        stokes_ad = AdjointStokesArrays(backend, ni)
+        @suppress shear_adjoint(igg, stokes_ad; variational, observation = elsewhere)
+        rejected = @suppress shear_adjoint(igg, stokes_ad; variational, warm_start = true)
+        cold = @suppress shear_adjoint(igg, AdjointStokesArrays(backend, ni); variational)
+        @test !rejected.warm_started
+        @test agree(rejected.gradient, cold.gradient)
+        # the check costs one sweep
+        @test rejected.iterations == cold.iterations + 1
+    end
+
     @test JustRelax.AdjointSolverState(nothing).iterations == 0
+    @test !JustRelax.AdjointSolverState(nothing).warm_started
     finalize_global_grid(; finalize_MPI = false)
 end
