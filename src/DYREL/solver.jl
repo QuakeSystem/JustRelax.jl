@@ -137,7 +137,7 @@ fraction vanishes are eliminated rather than solved with air properties.
 - `adjoint_kwargs`: Iteration controls of the adjoint solve that differ from the forward's, as
   a NamedTuple with any of `ϵ`, `rel_drop`, `iterMax_PH`, `iterMax_DR` (or `iterMax`),
   `total_iterMax`, `nout`, `verbose_PH`, `verbose_DR`, `pressure_relaxation`,
-  `penalty_scaling`, `penalty_factor`, `inner_solver` and `deflation`, e.g.
+  `penalty_scaling`, `penalty_factor`, `inner_solver`, `deflation` and `warm_start`, e.g.
   `adjoint_kwargs = (; ϵ = 1.0e-6, total_iterMax = 100_000, verbose_PH = false)`. Options not
   given are those of the forward solve, except `rel_drop` (default `0.1`). `ϵ` defaults to
   the `ϵ` of `dyrel`. Default: `(;)`.
@@ -150,6 +150,12 @@ fraction vanishes are eliminated rather than solved with air properties.
   `deflation = k` lets BiCGStab deflate the last `k` solution increments of the pressure
   passes, which helps when a few modes converge very slowly, e.g. a stiff body enclosed by a
   weak layer. Default: `0`, no deflation.
+  `warm_start = true` starts the adjoint iteration from the `λV`, `λP` left in `stokes_ad` by
+  the previous adjoint solve instead of zero, for repeated solves of the same step with
+  slightly changed parameters, as between the iterations of an optimizer (after Glaide.jl). The
+  stopping criterion stays relative to the residual at zero, so the result is the same as a cold
+  start to within `ϵ`; `stokes_ad.solver.iterations` holds the number of reverse sweeps of the
+  last solve. Keep one `stokes_ad` per warm-started step. Default: `false`.
 - `observation`: Objective `J` of the adjoint solve, required with `adjoint = true`: a box
   `(; field, center, half_width)` with `J = Σ field` over the nodes inside it, or a weighted
   field `(; field, weights)` with `J = Σ weights · field` and `weights` of the size of the

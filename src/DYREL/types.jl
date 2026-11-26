@@ -63,10 +63,13 @@ struct DYREL{T, F}
 end
 
 # Iteration state the adjoint solver keeps between solves: its own `DYREL`, set by the first
-# adjoint solve. Not device data, so `adapt` leaves it as is.
+# adjoint solve, and the number of reverse sweeps of the last solve. Not device data, so `adapt`
+# leaves it as is.
 mutable struct AdjointSolverState
     dyrel::Any
+    iterations::Int
 end
+AdjointSolverState(dyrel) = AdjointSolverState(dyrel, 0)
 
 Adapt.adapt_structure(_, state::AdjointSolverState) = state
 

@@ -37,6 +37,7 @@ function solve_DYREL_adjoint!(
         penalty_factor = nothing,
         inner_solver = :bicgstab,
         deflation = 0,
+        warm_start = false,
         kwargs...,
     ) where {N}
     factor = adjoint_penalty_factor(penalty_scaling, penalty_factor)
@@ -110,10 +111,13 @@ function solve_DYREL_adjoint!(
     dirichlet = velocity_dirichlet(flow_bcs)
     check_observation_dirichlet(observation, dirichlet)
 
-    # Every solve starts from λ = 0: the previous time step's λ did not shorten the solve (and
-    # lengthened it on fine grids). The momentum residual is measured against its value at
-    # λ = 0, the objective's velocity seed.
-    foreach(A -> fill!(A, 0), (stokes_ad.λV.Vx, stokes_ad.λV.Vy, stokes_ad.λP))
+    # A solve starts from λ = 0, or with `warm_start` from the λ left in `stokes_ad`, e.g. the
+    # previous optimizer iteration's at the same step (the previous time step's λ did not shorten
+    # the solve). Either way the momentum residual is measured against its value at λ = 0, the
+    # objective's seed, so that a warm start does not change the stopping criterion.
+    λ_unknowns = (stokes_ad.λV.Vx, stokes_ad.λV.Vy, stokes_ad.λP)
+    λ_start = warm_start ? map(copy, λ_unknowns) : nothing
+    foreach(A -> fill!(A, 0), λ_unknowns)
     initialize_adjoint_iteration!(stokes_ad, ni)
     seed_observation!(observation)
     momentum_norms() = ntuple(d -> norm_mpi(adjoint_velocity_residuals[d]) / √(v_dofs[d]), dim)
@@ -131,6 +135,11 @@ function solve_DYREL_adjoint!(
         end
     end
     errV0 = momentum_residual_reference(ntuple(_ -> 0.0, dim), errV_seed)
+    if !isnothing(λ_start)
+        foreach(copyto!, λ_unknowns, λ_start)
+        # nodes prescribed in this solve are not unknowns
+        foreach(zero_dirichlet!, (stokes_ad.λV.Vx, stokes_ad.λV.Vy), dirichlet)
+    end
 
     # Momentum residual of (λV, λP) with the Schur correction, which the DR update kernel
     # applies itself, for the Krylov inner solver
@@ -294,6 +303,7 @@ function solve_DYREL_adjoint!(
     # The momentum adjoint of a prescribed velocity node is not an unknown. The sweep already
     # keeps it at zero (its residual is zeroed); this guards against any drift of the inner solver.
     foreach(zero_dirichlet!, λV, dirichlet)
+    stokes_ad.solver.iterations = iter
 
     # sensitivity evaluation
     compute_sensitivities!(
