@@ -134,12 +134,9 @@ function solve_VariationalDYREL_adjoint!(
     dirichlet = velocity_dirichlet(flow_bcs)
     check_observation_dirichlet(observation, dirichlet)
 
-    # A solve starts from λ = 0, or with `warm_start` from the λ left in `stokes_ad`, e.g. the
-    # previous optimizer iteration's at the same step (the previous time step's λ did not shorten
-    # the solve). Either way the momentum residual is measured against its value at λ = 0, the
-    # objective's seed, so that a warm start does not change the stopping criterion.
     λ_unknowns = (λVi..., stokes_ad.λP)
     λ_start = warm_start ? map(copy, λ_unknowns) : nothing
+    # errV0 is taken at λ = 0, also with a warm start, so the stopping criterion does not change
     foreach(A -> fill!(A, 0), λ_unknowns)
     initialize_adjoint_iteration!(stokes_ad, ni)
     seed_observation!(observation)
@@ -165,9 +162,7 @@ function solve_VariationalDYREL_adjoint!(
         foreach((λ, mask) -> λ .= ifelse.(mask, λ, 0), λVi, maskV)
         stokes_ad.λP .= ifelse.(maskP, stokes_ad.λP, 0)
         foreach(zero_dirichlet!, λV, dirichlet)
-        # Keep the previous λ only if it is a better start than zero: its momentum residual must
-        # be below the reference of a cold start. A λ of another problem, e.g. from before a
-        # change of the velocity boxes, can be worse.
+        # a λ of another problem can be a worse start than zero
         reset_adjoint_residuals!(stokes_ad, ni)
         seed_observation!(observation)
         variational_adjoint_residual!(
