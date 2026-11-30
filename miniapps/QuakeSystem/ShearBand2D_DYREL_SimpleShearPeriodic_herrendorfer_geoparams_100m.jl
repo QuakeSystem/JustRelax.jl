@@ -7,6 +7,10 @@ Same physics as the 500 m miniapp, with a uniform 100 m grid:
     nel_y = 1500          → Δy = 100 m on [-150 km, 0]
     Wf    = 100 m
 
+`ShearBand2D_DYREL_SimpleShearPeriodic_herrendorfer_geoparams_100m.pvd` is written
+next to this file. Snapshots (every 20 steps) and the probe CSV go in
+`ShearBand2D_DYREL_SimpleShearPeriodic_herrendorfer_geoparams_100m/`.
+
 Requires CUDA. Prefer 8 Julia threads for host-side work:
 
     julia -t 8 --project=. miniapps/QuakeSystem/ShearBand2D_DYREL_SimpleShearPeriodic_herrendorfer_geoparams_100m.jl
@@ -33,6 +37,7 @@ using GeoParams
 using WriteVTK
 using Adapt
 
+include(joinpath(@__DIR__, "setup_output.jl"))
 include(joinpath(@__DIR__, "simple_shear_setup.jl"))
 include(joinpath(@__DIR__, "simple_shear_rheology.jl"))
 
@@ -120,19 +125,7 @@ function vertex_velocity(stokes, ni)
     return Vxv, Vyv
 end
 
-function reset_vtk(vtk_dir, pvd)
-    mkpath(vtk_dir)
-    rm(pvd * ".pvd"; force = true)
-    for path in readdir(vtk_dir; join = true)
-        name = basename(path)
-        startswith(name, "shearband_100m_") || continue
-        endswith(name, ".vtr") || endswith(name, ".vts") || continue
-        rm(path; force = true)
-    end
-    return nothing
-end
-
-function write_paraview(stokes, fields, phase_ratios, grid, ni, it, t, pvd, L, V0)
+function write_paraview(stokes, fields, phase_ratios, grid, ni, it, t, files, L, V0)
     tensor_invariant!(stokes.τ)
     tensor_invariant!(stokes.ε)
     Vxv, Vyv = vertex_velocity(stokes, ni)
@@ -142,8 +135,7 @@ function write_paraview(stokes, fields, phase_ratios, grid, ni, it, t, pvd, L, V
     velocity[1, :, :] .= Float32.(Vxv)
     velocity[2, :, :] .= Float32.(Vyv)
     xvi = ntuple(d -> Array(grid.xvi[d]), 2)
-    fname = joinpath(dirname(pvd), "shearband_100m_" * lpad(string(it), 8, '0'))
-    vtk_grid(fname, xvi...; compress = true) do vtk
+    return save_setup_vtk(files, xvi, it, t; compress = true) do vtk
         vtk["phase", VTKPointData()] = phase_ids(phase_ratios.vertex)
         vtk["tau_xy", VTKPointData()] = Float32.(Array(stokes.τ.xy))
         vtk["eta_v", VTKPointData()] = Float32.(Array(stokes.viscosity.ηv))
@@ -159,11 +151,7 @@ function write_paraview(stokes, fields, phase_ratios, grid, ni, it, t, pvd, L, V
         vtk["j2_dev_stress", VTKCellData()] = Float32.(Array(stokes.τ.II))
         vtk["j2_strain_rate", VTKCellData()] = Float32.(Array(stokes.ε.II))
         vtk["TimeValue"] = t
-        paraview_collection(pvd; append = true) do collection
-            collection_add_timestep(collection, vtk, t)
-        end
     end
-    return fname
 end
 
 function main(
@@ -188,9 +176,7 @@ function main(
         inertia = true,
         ρ_inertia = nothing,
         probe = (; x = -50.0e3, z = -75.0e3),
-        csv_path = joinpath(@__DIR__, "ShearBand100m", "probe_100m_x-50000_z-75000.csv"),
         vtk_every = 20,
-        pvd = joinpath(@__DIR__, "ShearBand100m", "shearband_100m"),
         print_every = 10,
     )
     CUDA.functional() || error("CUDA is not functional on this machine.")
@@ -228,6 +214,8 @@ function main(
     )
 
     ip, jp, x_p, z_p = nearest_vertex_indices(xvi, probe.x, probe.z)
+    files = setup_output(@__FILE__)
+    csv_path = output_file(files, "probe_x$(round(Int, x_p))_z$(round(Int, z_p)).csv")
     csv_io = open_probe_csv(csv_path, x_p, z_p, 0.0)
     println("probe vertex indices (i,j)=($ip,$jp); requested ($(probe.x), $(probe.z))")
     println("threads=$(Threads.nthreads())  CUDA device=$(CUDA.name(CUDA.device()))")
@@ -278,8 +266,7 @@ function main(
         "GeoParams RSF Herrendörfer 100 m (CUDA): ni=$ni, Δx=$(Δx) m, Wf=$Wf m, " *
             "dt=$dt, nsteps=$nsteps, t_max=$t_max, inertia=$inertia",
     )
-    println("ParaView every $vtk_every steps → $(pvd).pvd")
-    reset_vtk(dirname(pvd), pvd)
+    println("ParaView every $vtk_every steps → $(pvd_file(files))")
     t = 0.0
     it = 0
     out = nothing
@@ -290,7 +277,7 @@ function main(
             sample0.Vx, sample0.Vy, sample0.τxy, sample0.Vp, sample0.Ω,
             sample0.a, sample0.b, sample0.ηv, sample0.P,
         )
-        vtk0 = write_paraview(stokes, fields, phase_ratios, grid, ni, it, t, pvd, L_rsf, V0_rsf)
+        vtk0 = write_paraview(stokes, fields, phase_ratios, grid, ni, it, t, files, L_rsf, V0_rsf)
         println("VTK it=$it t=$t → $vtk0")
         while it < nsteps && t < t_max
             out = solve_DYREL!(
@@ -320,7 +307,7 @@ function main(
             )
             if rem(it, vtk_every) == 0
                 vtk_name = write_paraview(
-                    stokes, fields, phase_ratios, grid, ni, it, t, pvd, L_rsf, V0_rsf,
+                    stokes, fields, phase_ratios, grid, ni, it, t, files, L_rsf, V0_rsf,
                 )
                 println("VTK it=$it t=$t → $vtk_name")
             end
@@ -435,7 +422,6 @@ if abspath(PROGRAM_FILE) == @__FILE__
             dt = 500.0,
             inertia = true,
             probe = (; x = -50.0e3, z = -75.0e3),
-            csv_path = joinpath(@__DIR__, "ShearBand100m", "probe_100m_x-50000_z-75000.csv"),
         )
     end
 end

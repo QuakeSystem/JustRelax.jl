@@ -5,8 +5,11 @@ Series CompositeRheology (linear dashpot, RateStateFriction, elasticity).
 `solve_DYREL!` uses `gp_rsf` (RateStateArrays). Ω is frozen during iterations and
 advanced after the step from the frictional strain rate only.
 
-Default run: 300×24 mesh, up to 103000 steps or t = 1e9 s. Writes a ParaView-readable
-CSV time series at the velocity-strengthening probe (x, z) = (−50 km, −75 km).
+Default run: 300×24 mesh, up to 103000 steps or t = 1e9 s.
+`ShearBand2D_DYREL_SimpleShearPeriodic_herrendorfer_geoparams.pvd` is written
+next to this file. Snapshots (every 20 steps) and the probe CSV go in
+`ShearBand2D_DYREL_SimpleShearPeriodic_herrendorfer_geoparams/`. The probe is
+the velocity-strengthening point (x, z) = (−50 km, −75 km).
 =#
 const isCUDA = false
 
@@ -38,7 +41,9 @@ else
 end
 
 using GeoParams
+using WriteVTK
 
+include(joinpath(@__DIR__, "setup_output.jl"))
 include(joinpath(@__DIR__, "simple_shear_setup.jl"))
 include(joinpath(@__DIR__, "simple_shear_rheology.jl"))
 
@@ -65,6 +70,58 @@ function open_probe_csv(path, x, y, z)
     flush(io)
     println("probe CSV → $path  at ($(x), $(y), $(z))")
     return io
+end
+
+"Aging-law state in seconds: θ = (L / V₀) exp(Ω)."
+theta_seconds(Ω, L, V0) = (L / V0) * exp(Ω)
+
+function phase_ids(phase_loc)
+    cells = Array(phase_loc)
+    ids = [argmax(p) for p in cells]
+    return reshape(Float32.(ids), size(cells))
+end
+
+"Vertex velocity from the staggered faces, same stencil as `velocity2vertex!`."
+function vertex_velocity(stokes, ni)
+    nx, ny = ni
+    Vx = Array(stokes.V.Vx)
+    Vy = Array(stokes.V.Vy)
+    Vxv = Array{Float64}(undef, nx + 1, ny + 1)
+    Vyv = Array{Float64}(undef, nx + 1, ny + 1)
+    @inbounds for j in 1:(ny + 1), i in 1:(nx + 1)
+        Vxv[i, j] = (Vx[i, j] + Vx[i, j + 1]) / 2
+        Vyv[i, j] = (Vy[i, j] + Vy[i + 1, j]) / 2
+    end
+    return Vxv, Vyv
+end
+
+function write_paraview(stokes, fields, phase_ratios, grid, ni, it, t, files, L, V0)
+    tensor_invariant!(stokes.τ)
+    tensor_invariant!(stokes.ε)
+    Vxv, Vyv = vertex_velocity(stokes, ni)
+    Ωv = Array(fields.Ωv)
+    state = theta_seconds.(Ωv, L, V0)
+    velocity = zeros(Float32, 2, (ni .+ 1)...)
+    velocity[1, :, :] .= Float32.(Vxv)
+    velocity[2, :, :] .= Float32.(Vyv)
+    xvi = ntuple(d -> Array(grid.xvi[d]), 2)
+    return save_setup_vtk(files, xvi, it, t) do vtk
+        vtk["phase", VTKPointData()] = phase_ids(phase_ratios.vertex)
+        vtk["tau_xy", VTKPointData()] = Float32.(Array(stokes.τ.xy))
+        vtk["eta_v", VTKPointData()] = Float32.(Array(stokes.viscosity.ηv))
+        vtk["Omega", VTKPointData()] = Float32.(Ωv)
+        vtk["state", VTKPointData()] = Float32.(state)
+        vtk["Vp", VTKPointData()] = Float32.(Array(fields.Vp_v))
+        vtk["a_eff", VTKPointData()] = Float32.(Array(fields.a_eff_v))
+        vtk["b_eff", VTKPointData()] = Float32.(Array(fields.b_eff_v))
+        vtk["velocity", VTKPointData()] = velocity
+        vtk["phase_cell", VTKCellData()] = phase_ids(phase_ratios.center)
+        vtk["P", VTKCellData()] = Float32.(Array(stokes.P))
+        vtk["eta", VTKCellData()] = Float32.(Array(stokes.viscosity.η))
+        vtk["j2_dev_stress", VTKCellData()] = Float32.(Array(stokes.τ.II))
+        vtk["j2_strain_rate", VTKCellData()] = Float32.(Array(stokes.ε.II))
+        vtk["TimeValue"] = t
+    end
 end
 
 function write_probe_csv!(io, t, x, y, z, Vx, Vy, τxy, Vp, Ω, a, b, ηv, P)
@@ -103,7 +160,7 @@ function main(
         inertia = true,
         ρ_inertia = nothing,
         probe = (; x = -50.0e3, z = -75.0e3),
-        csv_path = joinpath(@__DIR__, "VTK", "probe_x-50000_z-75000.csv"),
+        vtk_every = 20,
         print_every = 1,
     )
     mesh = segmented_grid_2D(;
@@ -119,6 +176,9 @@ function main(
     (; xci, xvi) = grid
 
     rheology = init_rheology_rate_state(; η = η0, G = G0, ν = ν, V₀ = V_top, Wf = Wf)
+    rsf_law = GeoParams.rate_state_element(rheology[2].CompositeRheology[1])
+    L_rsf = float(rsf_law.L.val)
+    V0_rsf = float(rsf_law.V₀.val)
     phase_ratios = PhaseRatios(backend_JP, length(rheology), ni)
     init_phase_ratios_from_grid!(phase_ratios, ph_vertex, length(rheology))
 
@@ -130,7 +190,10 @@ function main(
     )
 
     ip, jp, x_p, z_p = nearest_vertex_indices(xvi, probe.x, probe.z)
+    files = setup_output(@__FILE__)
+    csv_path = output_file(files, "probe_x$(round(Int, x_p))_z$(round(Int, z_p)).csv")
     csv_io = open_probe_csv(csv_path, x_p, z_p, 0.0)
+    println("ParaView every $vtk_every steps → $(pvd_file(files))")
     println("probe vertex indices (i,j)=($ip,$jp); requested ($(probe.x), $(probe.z))")
 
     flow_bcs = VelocityBoundaryConditions(;
@@ -183,6 +246,8 @@ function main(
     it = 0
     out = nothing
     try
+        vtk0 = write_paraview(stokes, fields, phase_ratios, grid, ni, it, t, files, L_rsf, V0_rsf)
+        println("VTK it=$it t=$t → $vtk0")
         while it < nsteps && t < t_max
             out = solve_DYREL!(
                 stokes, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, grid, dt, igg;
@@ -223,6 +288,12 @@ function main(
                     Float64(stokes.P[i0, jc]) + Float64(stokes.P[ic, j0])
             )
             write_probe_csv!(csv_io, t, x_p, z_p, 0.0, Vx_p, Vy_p, τxy_p, Vp_p, Ω_p, a_p, b_p, ηv_p, P_p)
+            if rem(it, vtk_every) == 0
+                vtk_name = write_paraview(
+                    stokes, fields, phase_ratios, grid, ni, it, t, files, L_rsf, V0_rsf,
+                )
+                println("VTK it=$it t=$t → $vtk_name")
+            end
 
             if it == 1 || rem(it, print_every) == 0 || t >= t_max || it >= nsteps
                 println(
@@ -261,6 +332,5 @@ if abspath(PROGRAM_FILE) == @__FILE__
         dt = 500.0,
         inertia = true,
         probe = (; x = -50.0e3, z = -75.0e3),
-        csv_path = joinpath(@__DIR__, "VTK", "probe_x-50000_z-75000.csv"),
     )
 end

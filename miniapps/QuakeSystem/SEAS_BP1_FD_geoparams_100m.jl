@@ -42,7 +42,8 @@ time) and launch with 8 threads.
 `--run` integrates to 3e10 s. Output is SI: time in s, slip in m, slip rate and
 `Vp` in m/s, stress in Pa, and the state variable θ in s. Each CSV starts with
 a header whose first column is `Time`, so ParaView can use it as a time series.
-Snapshots go to `VTK/seas_bp1_fd.pvd` every 10 steps, with the fields LaMEM
+`SEAS_BP1_FD_geoparams_100m.pvd` is written next to this file. Snapshots and CSV
+files go in `SEAS_BP1_FD_geoparams_100m/`, every 10 steps, with the fields LaMEM
 writes for this benchmark: phase, velocity, j2_dev_stress, j2_strain_rate,
 state_rsf, state_rsf_cell, Vp_rsf, Vp_rsf_cell.
 =#
@@ -55,6 +56,8 @@ end
 using JustRelax, JustRelax.JustRelax3D
 using WriteVTK
 using Printf
+
+include(joinpath(@__DIR__, "setup_output.jl"))
 
 const backend = @static if isCUDA
     JustRelax.CUDABackend
@@ -222,9 +225,9 @@ function theta_seconds(Ω, L, V0)
     return (L / V0) * exp(Ω)
 end
 
-function fault_station_path(km)
+function fault_station_path(dir, km)
     label = km == floor(km) ? string(Int(km)) : string(km)
-    return joinpath(@__DIR__, "VTK", "seas_bp1_fd_100m_fault_$(label)km.csv")
+    return joinpath(dir, "fault_$(label)km.csv")
 end
 
 function open_fault_station_csv(path)
@@ -306,19 +309,7 @@ function xy_edge_to_cell(edge, ni)
     return c
 end
 
-function reset_vtk(vtk_dir, pvd)
-    mkpath(vtk_dir)
-    rm(pvd * ".pvd"; force = true)
-    for path in readdir(vtk_dir; join = true)
-        name = basename(path)
-        startswith(name, "seas_bp1_fd_100m_") || continue
-        endswith(name, ".vtr") || endswith(name, ".vts") || continue
-        rm(path; force = true)
-    end
-    return nothing
-end
-
-function write_paraview(case, it, t, pvd, L, V0)
+function write_paraview(case, it, t, files, L, V0)
     (; grid, ni, stokes, fields) = case
     tensor_invariant!(stokes.τ)
     tensor_invariant!(stokes.ε)
@@ -331,8 +322,7 @@ function write_paraview(case, it, t, pvd, L, V0)
     velocity[2, :, :, :] .= Float32.(Vyv)
     velocity[3, :, :, :] .= Float32.(Vzv)
     xvi = ntuple(d -> Array(grid.xvi[d]), 3)
-    fname = joinpath(dirname(pvd), "seas_bp1_fd_100m_" * lpad(string(it), 8, '0'))
-    vtk_grid(fname, xvi...) do vtk
+    return save_setup_vtk(files, xvi, it, t) do vtk
         vtk["phase", VTKCellData()] = fill(Float32(1), ni)
         vtk["j2_dev_stress", VTKCellData()] = Float32.(Array(stokes.τ.II))
         vtk["j2_strain_rate", VTKCellData()] = Float32.(Array(stokes.ε.II))
@@ -342,11 +332,7 @@ function write_paraview(case, it, t, pvd, L, V0)
         vtk["Vp_rsf", VTKPointData()] = Float32.(xy_edge_to_vertex(Vp_e, ni))
         vtk["velocity", VTKPointData()] = velocity
         vtk["TimeValue"] = t
-        paraview_collection(pvd; append = true) do collection
-            collection_add_timestep(collection, vtk, t)
-        end
     end
-    return fname
 end
 
 """
@@ -486,8 +472,6 @@ function run_bp1(;
         rel_drop = 1.0e-2,
         ϵ = 1.0e-5,
         print_every = 1,
-        csv_path = joinpath(@__DIR__, "VTK", "seas_bp1_fd_100m_stations.csv"),
-        pvd = joinpath(@__DIR__, "VTK", "seas_bp1_fd_100m"),
     )
     case = smoke_bp1()
     (; igg, ni, grid, rheology, phase_ratios, fields, meta, flow_bcs, stokes, args, viscosity_cutoff) = case
@@ -499,9 +483,10 @@ function run_bp1(;
         error("fault stations $(FAULT_STATION_KM) were not found on the grid")
     slip = zeros(length(stations))
     fault_slip = zeros(length(fault_stations))
-    reset_vtk(dirname(pvd), pvd)
+    files = setup_output(@__FILE__)
+    csv_path = output_file(files, "stations.csv")
     csv = open_station_csv(csv_path)
-    fault_csv = [open_fault_station_csv(fault_station_path(s.km)) for s in fault_stations]
+    fault_csv = [open_fault_station_csv(fault_station_path(files.dir, s.km)) for s in fault_stations]
     ρg = @zeros(ni...), @zeros(ni...), @zeros(ni...)
     dyrel = DYREL(backend, stokes, rheology, phase_ratios, grid.di, dt; ϵ = ϵ)
     ρ_inertia = @zeros(ni...)
@@ -526,8 +511,8 @@ function run_bp1(;
             write_fault_row!(fault_csv[s], 0.0, station, 0.0, sample)
             flush(fault_csv[s])
         end
-        vtk_name = write_paraview(case, 0, 0.0, pvd, L, V0)
-        println("vtk it=0 t=0.0 → $(vtk_name).vtr")
+        vtk_name = write_paraview(case, 0, 0.0, files, L, V0)
+        println("vtk it=0 t=0.0 → $vtk_name")
         while it < nsteps && t < t_max
             out = solve_DYREL!(
                 stokes, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, grid, dt, igg;
@@ -564,8 +549,8 @@ function run_bp1(;
                 push!(fault_line, "$(station.km)km τ=$(sample.τ) Pa V=$(sample.rate) m/s")
             end
             if it == 1 || rem(it, nstep_out) == 0
-                vtk_name = write_paraview(case, it, t, pvd, L, V0)
-                println("vtk it=$it t=$t → $(vtk_name).vtr")
+                vtk_name = write_paraview(case, it, t, files, L, V0)
+                println("vtk it=$it t=$t → $vtk_name")
             end
             if it == 1 || rem(it, print_every) == 0
                 println(
@@ -584,10 +569,10 @@ function run_bp1(;
         JustRelax.MPI.Initialized() && finalize_global_grid(; finalize_MPI = false)
     end
     println("finished it=$it t=$t")
-    println("  paraview → $(pvd).pvd")
+    println("  paraview → $(pvd_file(files))")
     println("  all depths → $csv_path")
     for station in fault_stations
-        println("  fault $(station.km) km ($(station.depth_m) m) → $(fault_station_path(station.km))")
+        println("  fault $(station.km) km ($(station.depth_m) m) → $(fault_station_path(files.dir, station.km))")
     end
     return (; case, out, t, it)
 end
