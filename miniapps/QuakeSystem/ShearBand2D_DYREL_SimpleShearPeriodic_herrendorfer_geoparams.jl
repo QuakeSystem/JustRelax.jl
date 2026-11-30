@@ -157,7 +157,7 @@ function main(
     flow_bcs!(stokes, flow_bcs)
     update_halo!(@velocity(stokes)...)
 
-    dyrel = DYREL(backend, stokes, rheology, phase_ratios, grid.di, dt; ϵ = 1.0e-8)
+    dyrel = DYREL(backend, stokes, rheology, phase_ratios, grid.di, dt; ϵ = 1.0e-5)
 
     ρ_for_inertia = if !inertia
         nothing
@@ -187,11 +187,11 @@ function main(
             out = solve_DYREL!(
                 stokes, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, grid, dt, igg;
                 kwargs = (;
-                    verbose_PH = true,
+                    verbose_PH = false,
                     verbose_DR = false,
-                    iterMax = 50.0e1,
+                    iterMax = 100,
                     nout = 50,
-                    rel_drop = 1.0e-4,
+                    rel_drop = 1.0e-2,
                     linear_viscosity = true,
                     viscosity_cutoff = viscosity_cutoff,
                     gp_rsf = fields,

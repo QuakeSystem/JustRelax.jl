@@ -42,7 +42,7 @@ Snapshots go to `VTK/seas_bp1_fd.pvd` every 10 steps, with the fields LaMEM
 writes for this benchmark: phase, velocity, j2_dev_stress, j2_strain_rate,
 state_rsf, state_rsf_cell, Vp_rsf, Vp_rsf_cell.
 =#
-const isCUDA = true
+const isCUDA = false
 
 @static if isCUDA
     using CUDA
@@ -454,9 +454,9 @@ function run_bp1(;
         dt_min = 5.0e-3,
         dt_max = 1.0e9,
         nstep_out = 10,
-        iterMax = 50.0e2,
-        rel_drop = 1.0e-4,
-        ϵ = 1.0e-8,
+        iterMax = 100,
+        rel_drop = 1.0e-2,
+        ϵ = 1.0e-5,
         print_every = 1,
         csv_path = joinpath(@__DIR__, "VTK", "seas_bp1_fd_stations.csv"),
         pvd = joinpath(@__DIR__, "VTK", "seas_bp1_fd"),
