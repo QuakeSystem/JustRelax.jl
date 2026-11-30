@@ -137,7 +137,8 @@ function plastic_shear(igg, p, names; plasticity, adjoint = false, ϵ = 1.0e-10,
         verbose_PH = false, verbose_DR = false, iterMax = 2.0e5, total_iterMax = 4.0e5,
         # viscosity_relaxation = 1e-2 (the default): the v0.8.1-QS solve_DYREL! diverges from rest
         # with the faster update 0.5 that the cs-adjoint2026 solver tolerated
-        nout = 50, rel_drop = 0.5, viscosity_relaxation = 1.0e-2, linear_viscosity = false,
+        # nout = 10: velocity solves of 50 iterations stall while points pass the apex of the cone
+        nout = 10, rel_drop = 0.5, viscosity_relaxation = 1.0e-2, linear_viscosity = false,
         viscosity_cutoff = (1.0e-2, 1.0e2), adjoint, observation, gradients,
     )
     η = Array(stokes.viscosity.η)
@@ -343,7 +344,8 @@ end
         @test iszero(solution.clamped)
         plastic && @test solution.yielded > 0
         # the nonlinear solves converge to ~1e-10, so a smaller step is dominated by noise
-        check_gradients(variational_parameters, solution.gradient, names; h = 1.0e-4) do p
+        # (with plasticity, a 1e-4 step in β moves points across the apex of the yield cone)
+        check_gradients(variational_parameters, solution.gradient, names; h = plastic ? 1.0e-5 : 1.0e-4) do p
             @suppress variational_shear(igg, p, names; plastic).J
         end
     end

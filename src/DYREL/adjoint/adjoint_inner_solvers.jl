@@ -179,7 +179,7 @@ end
 # `compute_DR_residual_update_V!` holds the velocity.
 @parallel_indices (i, j) function update_adjoint_V_damping_DR!(
         Vx, Vy, dVxdτ, dVydτ, Rx, Ry, P, γ_eff, Dx, Dy, αVx, αVy, βVx, βVy, dτVx, dτVy,
-        _di_center, dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition},
+        _di_center, dirichlet::NamedTuple,
     )
     update_adjoint_V_damping_DR_point!(
         Vx, Vy, dVxdτ, dVydτ, Rx, Ry, P, γ_eff, Dx, Dy, αVx, αVy, βVx, βVy, dτVx, dτVy,
@@ -190,11 +190,11 @@ end
 
 @inline function update_adjoint_V_damping_DR_point!(
         Vx, Vy, dVxdτ, dVydτ, Rx, Ry, P, γ_eff, Dx, Dy, αVx, αVy, βVx, βVy, dτVx, dτVy,
-        _di_center, dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition}, i, j,
+        _di_center, dirichlet::NamedTuple, i, j,
     )
     @inbounds begin
         if i ≤ size(Dx, 1) && j ≤ size(Dx, 2)
-            if isdirichlet(dirichlet[1], i + 1, j + 1)
+            if isdirichlet(dirichlet.Vx, i + 1, j + 1)
                 Rx[i + 1, j + 1] = 0.0
                 dVxdτ[i, j] = 0.0
                 Vx[i + 1, j + 1] = 0.0
@@ -209,7 +209,7 @@ end
             end
         end
         if i ≤ size(Dy, 1) && j ≤ size(Dy, 2)
-            if isdirichlet(dirichlet[2], i + 1, j + 1)
+            if isdirichlet(dirichlet.Vy, i + 1, j + 1)
                 Ry[i + 1, j + 1] = 0.0
                 dVydτ[i, j] = 0.0
                 Vy[i + 1, j + 1] = 0.0
@@ -246,7 +246,7 @@ end
 @parallel_indices (i, j) function update_adjoint_V_damping_DR!(
         Vx, Vy, dVxdτ, dVydτ, Rx, Ry, P, γ_eff, Dx, Dy, αVx, αVy, βVx, βVy, dτVx, dτVy,
         ϕ::JustRelax.RockRatio, _di_center,
-        dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition},
+        dirichlet::NamedTuple,
     )
     update_adjoint_V_damping_DR_point!(
         Vx, Vy, dVxdτ, dVydτ, Rx, Ry, P, γ_eff, Dx, Dy, αVx, αVy, βVx, βVy, dτVx, dτVy,
@@ -261,7 +261,7 @@ end
     )
     @inbounds begin
         if i ≤ size(Dx, 1) && j ≤ size(Dx, 2)
-            if isvalid_vx(ϕ, i + 1, j) && !isdirichlet(dirichlet[1], i + 1, j + 1)
+            if isvalid_vx(ϕ, i + 1, j) && !isdirichlet(dirichlet.Vx, i + 1, j + 1)
                 iE = wrap_next(i, size(γ_eff, 1))
                 Rx_ij = Rx[i + 1, j + 1] - (
                     ϕ.center[i, j] * γ_eff[i, j] * P[i, j] -
@@ -278,7 +278,7 @@ end
             end
         end
         if i ≤ size(Dy, 1) && j ≤ size(Dy, 2)
-            if isvalid_vy(ϕ, i, j + 1) && !isdirichlet(dirichlet[2], i + 1, j + 1)
+            if isvalid_vy(ϕ, i, j + 1) && !isdirichlet(dirichlet.Vy, i + 1, j + 1)
                 jN = wrap_next(j, size(γ_eff, 2))
                 Ry_ij = Ry[i + 1, j + 1] - (
                     ϕ.center[i, j] * γ_eff[i, j] * P[i, j] -
@@ -311,7 +311,7 @@ end
 # term on a prescribed row (its residual is zero), so its transpose is not added there either.
 @parallel_indices (i, j) function adjoint_schur_correction!(
         Rx, Ry, P, γ_eff, Dx, Dy, _di_center,
-        dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition},
+        dirichlet::NamedTuple,
     )
     adjoint_schur_correction_point!(Rx, Ry, P, γ_eff, Dx, Dy, _di_center, dirichlet, i, j)
     return nothing
@@ -319,11 +319,11 @@ end
 
 @inline function adjoint_schur_correction_point!(
         Rx, Ry, P, γ_eff, Dx, Dy, _di_center,
-        dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition}, i, j,
+        dirichlet::NamedTuple, i, j,
     )
     @inbounds begin
         if i ≤ size(Dx, 1) && j ≤ size(Dx, 2)
-            if isdirichlet(dirichlet[1], i + 1, j + 1)
+            if isdirichlet(dirichlet.Vx, i + 1, j + 1)
                 Rx[i + 1, j + 1] = 0.0
             else
                 iE = wrap_next(i, size(γ_eff, 1))
@@ -332,7 +332,7 @@ end
             end
         end
         if i ≤ size(Dy, 1) && j ≤ size(Dy, 2)
-            if isdirichlet(dirichlet[2], i + 1, j + 1)
+            if isdirichlet(dirichlet.Vy, i + 1, j + 1)
                 Ry[i + 1, j + 1] = 0.0
             else
                 jN = wrap_next(j, size(γ_eff, 2))
@@ -357,7 +357,7 @@ end
 # row (its residual is zero), so its transpose is not added there either.
 @parallel_indices (i, j) function adjoint_schur_correction!(
         Rx, Ry, P, γ_eff, Dx, Dy, ϕ::JustRelax.RockRatio, _di_center,
-        dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition},
+        dirichlet::NamedTuple,
     )
     adjoint_schur_correction_point!(Rx, Ry, P, γ_eff, Dx, Dy, ϕ, _di_center, dirichlet, i, j)
     return nothing
@@ -368,7 +368,7 @@ end
     )
     @inbounds begin
         if i ≤ size(Dx, 1) && j ≤ size(Dx, 2)
-            if isvalid_vx(ϕ, i + 1, j) && !isdirichlet(dirichlet[1], i + 1, j + 1)
+            if isvalid_vx(ϕ, i + 1, j) && !isdirichlet(dirichlet.Vx, i + 1, j + 1)
                 iE = wrap_next(i, size(γ_eff, 1))
                 Rx[i + 1, j + 1] -= (
                     ϕ.center[i, j] * γ_eff[i, j] * P[i, j] -
@@ -379,7 +379,7 @@ end
             end
         end
         if i ≤ size(Dy, 1) && j ≤ size(Dy, 2)
-            if isvalid_vy(ϕ, i, j + 1) && !isdirichlet(dirichlet[2], i + 1, j + 1)
+            if isvalid_vy(ϕ, i, j + 1) && !isdirichlet(dirichlet.Vy, i + 1, j + 1)
                 jN = wrap_next(j, size(γ_eff, 2))
                 Ry[i + 1, j + 1] -= (
                     ϕ.center[i, j] * γ_eff[i, j] * P[i, j] -

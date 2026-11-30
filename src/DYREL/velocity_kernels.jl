@@ -156,7 +156,7 @@ function compute_∇V_strain_rate_RP!(
         stokes, dyrel, rheology, phase_ratios, _di, ni, dt, do_strain_rate = true;
         ΔT = nothing, melt_fraction = nothing, kwargs...,
     )
-    @parallel (@idx ni .+ 1) compute_∇V_strain_rate_RP!(
+    @parallel_async (@idx ni .+ 1) compute_∇V_strain_rate_RP!(
         @strain(stokes)...,
         @velocity(stokes)...,
         stokes.R.RP,
@@ -385,44 +385,6 @@ end
     return nothing
 end
 
-# For internal velocity Dirichlet regions -- v0.6.1's DYREL solver has no
-# free-surface stabilization yet, so this is the plain overload above plus
-# `dirichlet` masking only (contrast with the "with Vx,Vy,dt" overload below,
-# which folds in a free-surface density-gradient correction and is unused by
-# this branch's solver.jl).
-@parallel_indices (i, j) function compute_PH_residual_V!(
-        Rx::AbstractArray{T, 2}, Ry, P, ΔPψ, τxx, τyy, τxy, ρgx, ρgy, _di_center, _di_vertex,
-        dirichlet::NTuple{2, AbstractDirichletBoundaryCondition},
-    ) where {T}
-    Base.@propagate_inbounds @inline av_xa(A) = _av_xa_wrap(A, i, j)
-    Base.@propagate_inbounds @inline av_ya(A) = _av_ya_wrap(A, i, j)
-
-    if i ≤ size(Rx, 1) && j ≤ size(Rx, 2)
-        if !isdirichlet(dirichlet[1], i + 1, j + 1)
-            _dx_c = @dx(_di_center, i)
-            _dy_v = @dy(_di_vertex, j)
-            Base.@propagate_inbounds @inline d_xa(A) = _d_xa_wrap(A, _dx_c, i, j)
-            Base.@propagate_inbounds @inline d_yi(A) = _d_yi(A, _dy_v, i, j)
-            Rx[i, j] = d_xa(τxx) + d_yi(τxy) - d_xa(P) - d_xa(ΔPψ) - av_xa(ρgx)
-        else
-            Rx[i, j] = zero(T)
-        end
-    end
-    if i ≤ size(Ry, 1) && j ≤ size(Ry, 2)
-        if !isdirichlet(dirichlet[2], i + 1, j + 1)
-            _dy_c = @dy(_di_center, j)
-            _dx_v = @dx(_di_vertex, i)
-            Base.@propagate_inbounds @inline d_ya(A) = _d_ya_wrap(A, _dy_c, i, j)
-            Base.@propagate_inbounds @inline d_xi(A) = _d_xi(A, _dx_v, i, j)
-            Ry[i, j] = d_ya(τyy) + d_xi(τxy) - d_ya(P) - d_ya(ΔPψ) - av_ya(ρgy)
-        else
-            Ry[i, j] = zero(T)
-        end
-    end
-    # end
-    return nothing
-end
-
 @parallel_indices (i, j) function compute_PH_residual_V!(
         Rx::AbstractArray{T, 2},
         Ry,
@@ -438,33 +400,7 @@ end
         _di_center,
         _di_vertex,
         dt,
-    ) where {T}
-    compute_PH_residual_V_point!(
-        Rx, Ry, Vx, Vy, P, ΔPψ, τxx, τyy, τxy, ρgx, ρgy, _di_center, _di_vertex, dt, i, j,
-    )
-    return nothing
-end
-
-# With internal velocity Dirichlet nodes `dirichlet = (bc_x, bc_y)` (e.g. the velocity boxes of
-# `VelocityBoundaryConditions(; dirichlet)`), with masks shaped like the velocity arrays:
-# momentum row (i, j) drives `V[i + 1, j + 1]`. A prescribed node is not an equation of the
-# system: its momentum residual is zero. Mirrors the variational kernel (velocity_kernels_VS.jl).
-@parallel_indices (i, j) function compute_PH_residual_V!(
-        Rx::AbstractArray{T, 2},
-        Ry,
-        Vx,
-        Vy,
-        P,
-        ΔPψ,
-        τxx,
-        τyy,
-        τxy,
-        ρgx,
-        ρgy,
-        _di_center,
-        _di_vertex,
-        dt,
-        dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition},
+        dirichlet,
     ) where {T}
     compute_PH_residual_V_point!(
         Rx, Ry, Vx, Vy, P, ΔPψ, τxx, τyy, τxy, ρgx, ρgy, _di_center, _di_vertex, dt,
@@ -473,33 +409,20 @@ end
     return nothing
 end
 
-# Body of `compute_PH_residual_V!` at point (i, j). It is a separate function so the adjoint
-# can differentiate one point at a time (see `enzyme_reverse_pointwise!`).
-@inline function compute_PH_residual_V_point!(
-        Rx::AbstractArray{T, 2},
-        Ry,
-        Vx,
-        Vy,
-        P,
-        ΔPψ,
-        τxx,
-        τyy,
-        τxy,
-        ρgx,
-        ρgy,
-        _di_center,
-        _di_vertex,
-        dt,
-        i::Integer, j::Integer,
+@parallel_indices (i, j) function compute_PH_residual_V!(
+        Rx::AbstractArray{T, 2}, Ry, Vx, Vy, P, ΔPψ, τxx, τyy, τxy, ρgx, ρgy, _di_center,
+        _di_vertex, dt,
     ) where {T}
-    return compute_PH_residual_V_point!(
+    compute_PH_residual_V_point!(
         Rx, Ry, Vx, Vy, P, ΔPψ, τxx, τyy, τxy, ρgx, ρgy, _di_center, _di_vertex, dt,
         no_velocity_dirichlet(), i, j,
     )
+    return nothing
 end
 
-# The prescribed rows of `dirichlet` get a zero residual. The adjoint differentiates this
-# function, so their momentum adjoint drops out of the pullback without further code.
+# Body of `compute_PH_residual_V!` at point (i, j). It is a separate function so the adjoint
+# can differentiate one point at a time (see `enzyme_reverse_pointwise!`). The prescribed rows of
+# `dirichlet` get a zero residual, so their momentum adjoint drops out of the pullback.
 @inline function compute_PH_residual_V_point!(
         Rx::AbstractArray{T, 2},
         Ry,
@@ -515,7 +438,7 @@ end
         _di_center,
         _di_vertex,
         dt,
-        dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition},
+        dirichlet::NamedTuple,
         i::Integer, j::Integer,
     ) where {T}
     # See the overload above: cell-centred fields wrap, the vertex field `τxy` does not.
@@ -528,11 +451,9 @@ end
         _dy_v = @dy(_di_vertex, j)
         Base.@propagate_inbounds @inline d_xa(A) = _d_xa_wrap(A, _dx_c, i, j)
         Base.@propagate_inbounds @inline d_yi(A) = _d_yi(A, _dy_v, i, j)
-        Rx[i, j] = if isdirichlet(dirichlet[1], i + 1, j + 1)
-            zero(T)
-        else
+        # momentum row (i, j) drives Vx[i + 1, j + 1]; a prescribed velocity has no residual
+        Rx[i, j] = isdirichlet(dirichlet.Vx, i + 1, j + 1) ? zero(T) :
             d_xa(τxx) + d_yi(τxy) - d_xa(P) - d_xa(ΔPψ) - av_xa(ρgx)
-        end
     end
 
     if i ≤ size(Ry, 1) && j ≤ size(Ry, 2)
@@ -552,15 +473,13 @@ end
         # correction term
         ρg_correction = (Vyᵢⱼ * ∂ρg∂y) * θ * dt
 
-        Ry[i, j] = if isdirichlet(dirichlet[2], i + 1, j + 1)
-            zero(T)
-        else
+        Ry[i, j] = isdirichlet(dirichlet.Vy, i + 1, j + 1) ? zero(T) :
             d_ya(τyy) + d_xi(τxy) - d_ya(P) - d_ya(ΔPψ) - av_ya(ρgy) + ρg_correction
-        end
     end
 
     return nothing
 end
+
 
 @parallel_indices (i, j, k) function compute_PH_residual_V!(
         Rx::AbstractArray{T, 3}, Ry, Rz, P, ΔPψ, τxx, τyy, τzz, τyz, τxz, τxy, ρgx, ρgy, ρgz, _di_center, _di_vertex
@@ -614,8 +533,9 @@ end
 end
 
 @parallel_indices (i, j, k) function compute_PH_residual_V!(
-        Rx::AbstractArray{T, 3}, Ry, Rz, Vx, Vy, Vz, P, ΔPψ, τxx, τyy, τzz, τyz, τxz, τxy, ρgx, ρgy, ρgz, _di_center, _di_vertex, dt
+        Rx::AbstractArray{T, 3}, Ry, Rz, Vx, Vy, Vz, P, ΔPψ, τxx, τyy, τzz, τyz, τxz, τxy, ρgx, ρgy, ρgz, _di_center, _di_vertex, dt, dirichlet
     ) where {T}
+    # `dirichlet` is always empty in 3D; see `check_velocity_dirichlet`
 
     # Cell-centred fields are differenced with the wrapping stencil: a momentum row reaches the
     # last cell index only when its direction is periodic, and that row is the seam face, whose
@@ -768,7 +688,6 @@ end
     return nothing
 end
 
-
 @parallel_indices (I...) function compute_dV!(
         dV::NTuple{N, AbstractArray{T, N}},
         dVdτ::NTuple{N, AbstractArray{T, N}},
@@ -840,121 +759,13 @@ end
         _di_center,
         _di_vertex,
         dt,
-    ) where {T}
-    compute_DR_residual_update_V_point!(
-        Rx, Ry, Vx, Vy, dVxdτ, dVydτ, P, θc, τxx, τyy, τxy, ρgx, ρgy,
-        Dx, Dy, αVx, αVy, βVx, βVy, dτVx, dτVy, _di_center, _di_vertex,
-        dt, no_velocity_dirichlet(), i, j,
-    )
-    return nothing
-end
-
-# With internal velocity Dirichlet nodes (see the `compute_PH_residual_V!` overload above): a
-# prescribed node holds its value, has no residual and no pseudo-time history.
-@parallel_indices (i, j) function compute_DR_residual_update_V!(
-        Rx::AbstractArray{T, 2},
-        Ry,
-        Vx,
-        Vy,
-        dVxdτ,
-        dVydτ,
-        P,
-        θc,
-        τxx,
-        τyy,
-        τxy,
-        ρgx,
-        ρgy,
-        Dx,
-        Dy,
-        αVx,
-        αVy,
-        βVx,
-        βVy,
-        dτVx,
-        dτVy,
-        _di_center,
-        _di_vertex,
-        dt,
-        dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition},
+        dirichlet,
     ) where {T}
     compute_DR_residual_update_V_point!(
         Rx, Ry, Vx, Vy, dVxdτ, dVydτ, P, θc, τxx, τyy, τxy, ρgx, ρgy,
         Dx, Dy, αVx, αVy, βVx, βVy, dτVx, dτVy, _di_center, _di_vertex,
         dt, dirichlet, i, j,
     )
-    return nothing
-end
-
-# For internal velocity boundary conditions
-@parallel_indices (i, j) function compute_DR_residual_update_V!(
-        Rx::AbstractArray{T, 2},
-        Ry,
-        Vx,
-        Vy,
-        dVxdτ,
-        dVydτ,
-        P,
-        θc,
-        τxx,
-        τyy,
-        τxy,
-        ρgx,
-        ρgy,
-        Dx,
-        Dy,
-        αVx,
-        αVy,
-        βVx,
-        βVy,
-        dτVx,
-        dτVy,
-        _di_center,
-        _di_vertex,
-        dirichlet::NTuple{2, AbstractDirichletBoundaryCondition},
-    ) where {T}
-    Base.@propagate_inbounds @inline av_xa(A) = _av_xa_wrap(A, i, j)
-    Base.@propagate_inbounds @inline av_ya(A) = _av_ya_wrap(A, i, j)
-
-    @inbounds begin
-        if i ≤ size(Rx, 1) && j ≤ size(Rx, 2)
-            if !isdirichlet(dirichlet[1], i + 1, j + 1)
-                _dx_c = @dx(_di_center, i)
-                _dy_v = @dy(_di_vertex, j)
-                Base.@propagate_inbounds @inline d_xa(A) = _d_xa_wrap(A, _dx_c, i, j)
-                Base.@propagate_inbounds @inline d_yi(A) = _d_yi(A, _dy_v, i, j)
-                Rx_ij = (d_xa(τxx) + d_yi(τxy) - d_xa(P) - d_xa(θc) - av_xa(ρgx)) / Dx[i, j]
-                Rx[i, j] = Rx_ij
-
-                dVx_new, ΔVx = damped_update_V(dVxdτ[i, j], Rx_ij, αVx[i, j], βVx[i, j], dτVx[i, j])
-                dVxdτ[i, j] = dVx_new
-                Vx[i + 1, j + 1] += ΔVx
-            else
-                apply_dirichlet!(Vx, dirichlet[1], i + 1, j + 1)
-                Rx[i, j] = zero(T)
-                dVxdτ[i, j] = zero(T)
-            end
-        end
-        if i ≤ size(Ry, 1) && j ≤ size(Ry, 2)
-            if !isdirichlet(dirichlet[2], i + 1, j + 1)
-                _dy_c = @dy(_di_center, j)
-                _dx_v = @dx(_di_vertex, i)
-                Base.@propagate_inbounds @inline d_ya(A) = _d_ya_wrap(A, _dy_c, i, j)
-                Base.@propagate_inbounds @inline d_xi(A) = _d_xi(A, _dx_v, i, j)
-                Ry_ij = (d_ya(τyy) + d_xi(τxy) - d_ya(P) - d_ya(θc) - av_ya(ρgy)) / Dy[i, j]
-                Ry[i, j] = Ry_ij
-
-                dVy_new, ΔVy = damped_update_V(dVydτ[i, j], Ry_ij, αVy[i, j], βVy[i, j], dτVy[i, j])
-                dVydτ[i, j] = dVy_new
-                Vy[i + 1, j + 1] += ΔVy
-            else
-                apply_dirichlet!(Vy, dirichlet[2], i + 1, j + 1)
-                Ry[i, j] = zero(T)
-                dVydτ[i, j] = zero(T)
-            end
-        end
-    end
-
     return nothing
 end
 
@@ -983,7 +794,7 @@ end
         _di_center,
         _di_vertex,
         dt,
-        dirichlet::NTuple{2, JustRelax.AbstractDirichletBoundaryCondition},
+        dirichlet::NamedTuple,
         i::Integer,
         j::Integer,
     ) where {T}
@@ -995,9 +806,10 @@ end
     Base.@propagate_inbounds @inline av_ya(A) = _av_ya_wrap(A, i, j)
 
     @inbounds begin
-        if i ≤ size(Rx, 1) && j ≤ size(Rx, 2) && isdirichlet(dirichlet[1], i + 1, j + 1)
-            # prescribed node: hold the value, no residual, no pseudo-time history
-            apply_dirichlet!(Vx, dirichlet[1], i + 1, j + 1)
+        # A prescribed velocity is re-imposed every iteration and contributes no residual or
+        # damping history.
+        if i ≤ size(Rx, 1) && j ≤ size(Rx, 2) && isdirichlet(dirichlet.Vx, i + 1, j + 1)
+            apply_dirichlet!(Vx, dirichlet.Vx, i + 1, j + 1)
             Rx[i, j] = zero(T)
             dVxdτ[i, j] = zero(T)
         elseif i ≤ size(Rx, 1) && j ≤ size(Rx, 2)
@@ -1012,8 +824,8 @@ end
             dVxdτ[i, j] = dVx_new
             Vx[i + 1, j + 1] += ΔVx
         end
-        if i ≤ size(Ry, 1) && j ≤ size(Ry, 2) && isdirichlet(dirichlet[2], i + 1, j + 1)
-            apply_dirichlet!(Vy, dirichlet[2], i + 1, j + 1)
+        if i ≤ size(Ry, 1) && j ≤ size(Ry, 2) && isdirichlet(dirichlet.Vy, i + 1, j + 1)
+            apply_dirichlet!(Vy, dirichlet.Vy, i + 1, j + 1)
             Ry[i, j] = zero(T)
             dVydτ[i, j] = zero(T)
         elseif i ≤ size(Ry, 1) && j ≤ size(Ry, 2)
@@ -1072,7 +884,9 @@ end
         _di_center,
         _di_vertex,
         dt,
+        dirichlet,
     ) where {T}
+    # `dirichlet` is always empty in 3D; see `check_velocity_dirichlet`
 
     # Cell-centred fields are differenced with the wrapping stencil: a momentum row reaches the
     # last cell index only when its direction is periodic, and that row is the seam face, whose

@@ -33,6 +33,15 @@ end
 
 const TA = PTArray(backend)
 
+# Internal kernels must come from the module initialized for the selected backend.
+const JR2K = @static if ENV["JULIA_JUSTRELAX_BACKEND"] === "AMDGPU"
+    Base.get_extension(JustRelax, :JustRelaxAMDGPUExt).JustRelax2D
+elseif ENV["JULIA_JUSTRELAX_BACKEND"] === "CUDA"
+    Base.get_extension(JustRelax, :JustRelaxCUDAExt).JustRelax2D
+else
+    JustRelax.JustRelax2D
+end
+
 @parallel_indices (i, j) function init_inclusion!(phases, xc, yc)
     inside = (xc[i] - 0.5)^2 + (yc[j] - 0.5)^2 ≤ 0.1^2
     @index phases[1, i, j] = inside ? 0.0 : 1.0
@@ -102,18 +111,18 @@ function shear_thinning_inclusion(igg; variational)
     for τ_o in (stokes.τ_o.xx, stokes.τ_o.yy, stokes.τ_o.xy_c, stokes.τ_o.xx_v, stokes.τ_o.yy_v, stokes.τ_o.xy)
         fill!(τ_o, 0.0)
     end
+    # stress from η and h(τ) from that stress, unrelaxed
     η = Array(stokes.viscosity.η)
-    JustRelax2D.compute_stress_DYREL!(stokes, rheology, phase_ratios, 1.0, dt)
-    compute_viscosity_τII!(stokes, phase_ratios, args, rheology, cutoff)
+    JR2K.compute_stress_viscosity_DYREL!(
+        stokes, @zeros(ni...), @zeros(ni...), rheology, phase_ratios, 1.0, dt, 1.0, args, cutoff, false,
+    )
     return η, Array(stokes.viscosity.η)
 end
 
 @testset "DYREL converges the nonlinear viscosity" begin
     init_mpi = JustRelax.MPI.Initialized() ? false : true
     igg = IGG(init_global_grid(16, 16, 1; init_MPI = init_mpi)...)
-    # Only the variational solver tests the viscosity residual; `solve_DYREL!` keeps the
-    # convergence test of JustRelax v0.8.1-QS, which does not.
-    @testset "$(variational ? "variational" : "standard") solver" for variational in (true,)
+    @testset "$(variational ? "variational" : "standard") solver" for variational in (false, true)
         η, h = @suppress shear_thinning_inclusion(igg; variational)
         @test maximum(abs.(h .- η) ./ η) < 1.0e-6
     end

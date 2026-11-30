@@ -245,8 +245,8 @@ end
 # The observation must not read a prescribed velocity: it is a constant of the forward solve, so
 # its sensitivity would be silently zero.
 function check_observation_dirichlet(observation, dirichlet)
-    bc = observation.field === :Vx ? dirichlet[1] :
-        observation.field === :Vy ? dirichlet[2] : nothing
+    bc = observation.field === :Vx ? dirichlet.Vx :
+        observation.field === :Vy ? dirichlet.Vy : nothing
     (isnothing(bc) || isnothing(bc.mask)) && return nothing
     mask = Array(bc.mask.mask)
     (; i, j, weights) = observation
