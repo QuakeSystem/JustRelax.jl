@@ -42,6 +42,7 @@ function compute_sensitivities!(
         free_surface = false,
         constitutive_scratch = nothing,
         dirichlet = no_velocity_dirichlet(),
+        rsf_tangent = nothing,
     )
     periodic = periodic_dims(stokes)
     prepare_sensitivities!(stokes_ad, rheology, ni, gradients, igg)
@@ -63,6 +64,7 @@ function compute_sensitivities!(
     compute_stress_sensitivities!(
         stokes, stokes_ad, phase_ratios, rheology, λ_relaxation, dt, periodic, gradients, args
     )
+    accumulate_rsf_parameter_sensitivity!(rsf_tangent, stokes_ad)
 
     # 4. Pull the saved viscosity seeds back to the material parameters of the viscosity law.
     compute_viscosity_parameter_gradients!(
@@ -161,5 +163,27 @@ function compute_stress_sensitivities!(
             dt => nothing,
         ),
     )
+    return nothing
+end
+
+accumulate_rsf_parameter_sensitivity!(::Nothing, stokes_ad) = nothing
+
+# η̄ is the converged stress pullback. Dot it with the frozen ∂η/∂parameter. The strain-rate
+# dependence of η was already applied while solving for λ.
+function accumulate_rsf_parameter_sensitivity!(tangent, stokes_ad)
+    if tangent.center
+        η̄ = stokes_ad.viscosity.η
+        @. tangent.dΩ += tangent.dη_Ω * η̄
+        @. tangent.da += tangent.dη_a * η̄
+        @. tangent.db += tangent.dη_b * η̄
+        tangent.dD[] += sum(tangent.dη_D .* η̄)
+    end
+    if tangent.vertex
+        η̄ = stokes_ad.viscosity.ηv
+        @. tangent.dΩ_v += tangent.dη_Ω_v * η̄
+        @. tangent.da_v += tangent.dη_a_v * η̄
+        @. tangent.db_v += tangent.dη_b_v * η̄
+        tangent.dD[] += sum(tangent.dη_D_v .* η̄)
+    end
     return nothing
 end

@@ -189,7 +189,7 @@ function main(
                 kwargs = (;
                     verbose_PH = true,
                     verbose_DR = false,
-                    iterMax = 50.0e2,
+                    iterMax = 50.0e1,
                     nout = 50,
                     rel_drop = 1.0e-4,
                     linear_viscosity = true,

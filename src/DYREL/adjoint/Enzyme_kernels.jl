@@ -191,7 +191,8 @@ function enzyme_compute_stress_DYREL!(
         args,
         viscosity_cutoff,
         linear_viscosity,
-        constitutive_scratch,
+        constitutive_scratch;
+        rsf_tangent = nothing,
     )
     # These are local constitutive scratch fields, not additional adjoint unknowns. Clear values
     # left by the preceding global λV/λP iteration before forming the current implicit pullback.
@@ -218,6 +219,7 @@ function enzyme_compute_stress_DYREL!(
         ηv_bar = adjoint.viscosity.ηv,
         θ_bar = adjoint.θ,
     )
+    apply_rsf_viscosity_adjoint!(rsf_tangent, stokes, adjoint)
     return nothing
 end
 
@@ -566,4 +568,114 @@ function enzyme_compute_implicit_viscosity_τII!(
         (scratch.P_v => scratch.P_v_seed, stokes.P => adjoint.P),
     )
     return nothing
+end
+
+# Linearization η ≈ (∂η/∂ε) : ε + (∂η/∂P) P, with the coefficients frozen. Reverse mode scatters
+# η̄ onto the strain rate and the pressure. The coefficients already include the absolute-value
+# pressure map used by the forward kernel.
+
+@inline function rsf_vertex_linear_point!(
+        η, εxx, εyy, εxy, P, dεxx, dεyy, dεxy, dP, mask, periodic, i, j,
+    )
+    @inbounds if mask[i, j] > 0.5
+        Ic = clamped_indices(size(εxx), periodic, i, j)
+        η[i, j] = dεxx[i, j] * av_clamped(εxx, Ic...) +
+            dεyy[i, j] * av_clamped(εyy, Ic...) +
+            dεxy[i, j] * εxy[i, j] +
+            dP[i, j] * av_clamped(P, Ic...)
+    end
+    return nothing
+end
+
+@inline function rsf_center_linear_point!(
+        η, εxx, εyy, εxy, P, dεxx, dεyy, dεxy, dP, mask, i, j,
+    )
+    @inbounds if mask[i, j] > 0.5
+        η[i, j] = dεxx[i, j] * εxx[i, j] +
+            dεyy[i, j] * εyy[i, j] +
+            dεxy[i, j] * 0.25 * (εxy[i, j] + εxy[i + 1, j] + εxy[i, j + 1] + εxy[i + 1, j + 1]) +
+            dP[i, j] * P[i, j]
+    end
+    return nothing
+end
+
+apply_rsf_viscosity_adjoint!(::Nothing, stokes, adjoint) = nothing
+
+function apply_rsf_viscosity_adjoint!(tangent, stokes, adjoint)
+    if tangent.vertex
+        enzyme_reverse_pointwise!(
+            rsf_vertex_linear_point!,
+            size(tangent.ηv_scratch),
+            (
+                tangent.ηv_scratch => adjoint.viscosity.ηv,
+                stokes.ε.xx => adjoint.ε.xx,
+                stokes.ε.yy => adjoint.ε.yy,
+                stokes.ε.xy => adjoint.ε.xy,
+                stokes.P => adjoint.P,
+                tangent.dη_εxx_v => nothing,
+                tangent.dη_εyy_v => nothing,
+                tangent.dη_εxy_v => nothing,
+                tangent.dη_P_v => nothing,
+                tangent.mask_v => nothing,
+                periodic_dims(stokes) => nothing,
+            );
+            periodic = periodic_dims(stokes),
+        )
+    end
+    if tangent.center
+        enzyme_reverse_pointwise!(
+            rsf_center_linear_point!,
+            size(tangent.η_scratch),
+            (
+                tangent.η_scratch => adjoint.viscosity.η,
+                stokes.ε.xx => adjoint.ε.xx,
+                stokes.ε.yy => adjoint.ε.yy,
+                stokes.ε.xy => adjoint.ε.xy,
+                stokes.P => adjoint.P,
+                tangent.dη_εxx => nothing,
+                tangent.dη_εyy => nothing,
+                tangent.dη_εxy => nothing,
+                tangent.dη_P => nothing,
+                tangent.mask => nothing,
+            ),
+        )
+    end
+    return nothing
+end
+
+# Implicit derivative of the converged series stress. Unrolling the Newton/bisection loop is not
+# the derivative of the root. Only the prescribed strain rate is active here; parameter
+# derivatives are the frozen tangents in `rsf_viscosity_tangents`.
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfigWidth{1},
+        func::Enzyme.Const{typeof(solve_series_τII)},
+        ::Type{<:Enzyme.Active},
+        v::Enzyme.Const,
+        εII::Enzyme.Active,
+        args::Enzyme.Const,
+    )
+    ε = εII.val
+    if !(ε > 0)
+        τ = zero(typeof(float(ε)))
+        slope = zero(typeof(float(ε)))
+    else
+        τ = func.val(v.val, ε, args.val)
+        dεdτ = dεII_dτII(v.val, τ, args.val)
+        dεdτ = dεdτ isa Number ? dεdτ : first(dεdτ)
+        slope = (dεdτ > 0 && isfinite(dεdτ)) ? inv(dεdτ) : zero(typeof(float(τ)))
+    end
+    primal = EnzymeRules.needs_primal(config) ? τ : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, slope)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfigWidth{1},
+        func::Enzyme.Const{typeof(solve_series_τII)},
+        dret::Enzyme.Active,
+        slope,
+        v::Enzyme.Const,
+        εII::Enzyme.Active,
+        args::Enzyme.Const,
+    )
+    return (nothing, dret.val * slope, nothing)
 end

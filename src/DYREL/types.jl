@@ -66,6 +66,9 @@ end
 # adjoint solve. Not device data, so `adapt` leaves it as is.
 mutable struct AdjointSolverState
     dyrel::Any
+    # Rate-and-state viscosity tangent and ∂J/∂Ω, set by the adjoint when `gp_rsf` is on.
+    rsf::Any
+    AdjointSolverState(dyrel) = new(dyrel, nothing)
 end
 
 Adapt.adapt_structure(_, state::AdjointSolverState) = state

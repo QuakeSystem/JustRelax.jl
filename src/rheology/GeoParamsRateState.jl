@@ -817,3 +817,329 @@ function compute_dt_geoparams_rsf(
         dt_c = dt_c_min,
     )
 end
+
+# ---- adjoint of the series viscosity ------------------------------------
+#
+# The forward writes η = maxwell_creep_viscosity(DII, Ω, P, a, b) on the mask, with Ω frozen.
+# The Newton loop is not the derivative of that map. The tangent is the implicit derivative of
+# the converged series residual, followed by the explicit Maxwell inversion. A locked fault
+# returns the linear dashpot, and its friction derivatives are zero. `L` is unused at frozen Ω.
+
+struct RSFPointTangent{T}
+    active::Bool
+    η::T
+    dεxx::T
+    dεyy::T
+    dεxy::T
+    dP::T
+    dΩ::T
+    da::T
+    db::T
+    dD::T
+    dL::T
+end
+
+@inline function _rsf_zero_tangent(::Type{T}, η) where {T}
+    z = zero(T)
+    return RSFPointTangent{T}(false, T(η), z, z, z, z, z, z, z, z, z)
+end
+
+@inline function _rsf_live_tangent(η::T, dεxx, dεyy, dεxy, dP, dΩ, da, db, dD) where {T}
+    return RSFPointTangent{T}(
+        true, η, T(dεxx), T(dεyy), T(dεxy), T(dP), T(dΩ), T(da), T(db), T(dD), zero(T),
+    )
+end
+
+@inline function _as_float(x)
+    return float(x isa Number ? x : first(x))
+end
+
+# Value and (∂s/∂u, ∂s/∂k) of the overflow-safe sinh(u) exp(k) used by the friction element.
+@inline function _rsf_sinh_exp_ds(u, k)
+    T = promote_type(typeof(u), typeof(k))
+    u == 0 && return zero(T), zero(T), zero(T)
+    ln2 = T(0.6931471805599453)
+    if u > 40
+        s = exp(u + k - ln2)
+        return s, s, s
+    end
+    ek = exp(k)
+    s = sinh(u) * ek
+    if isfinite(s)
+        return s, cosh(u) * ek, s
+    end
+    s = exp(u + k - ln2)
+    return s, s, s
+end
+
+"""∂ε/∂(Ω, a, b, P, D) of the friction element at fixed stress."""
+@inline function _rsf_strain_partials(r, τ, P, Ω, a, b)
+    T = typeof(float(τ))
+    λ = T(r.λ.val)
+    μ₀ = T(r.μ₀.val)
+    V₀ = T(r.V₀.val)
+    aa = T(float(a))
+    bb = T(float(b))
+    C = T(r.C.val)
+    DD = T(r.D.val)
+    z = zero(T)
+    raw = T(float(P)) * (one(T) - λ)
+    Peff = raw > 0 ? raw : max(abs(raw), eps(one(T)))
+    excess = τ > C ? T(float(τ)) - C : z
+    if !(excess > 0) || !(aa > 0) || !(Peff > 0) || !(DD > 0) || !(V₀ > 0)
+        return (dΩ = z, da = z, db = z, dP = z, dD = z)
+    end
+    u = excess / (aa * Peff)
+    k = -(μ₀ + bb * T(float(Ω))) / aa
+    s, dsdu, dsdk = _rsf_sinh_exp_ds(u, k)
+    scale = V₀ / DD
+    ε = scale * s
+    return (
+        dΩ = scale * dsdk * (-bb / aa),
+        da = scale * (dsdu * (-u / aa) + dsdk * (-k / aa)),
+        db = scale * dsdk * (-T(float(Ω)) / aa),
+        dP = raw > 0 ? scale * dsdu * (-u / Peff) * (one(T) - λ) : z,
+        dD = -ε / DD,
+    )
+end
+
+"""
+    rsf_viscosity_tangents(comp, εxx, εyy, εxy, τxx, τyy, τxy, P, Ω, a, b, dt)
+
+Creep viscosity of a series composite and ∂η/∂(εxx, εyy, εxy, P, Ω, a, b, D).
+`dL` is zero. On the locked branch `active` is false and every derivative is zero.
+"""
+function rsf_viscosity_tangents(comp, εxx, εyy, εxy, τxx, τyy, τxy, P, Ω, a, b, dt)
+    G = shear_modulus_of(comp)
+    dtT = float(dt)
+    inv2 = (G > 0 && dtT > 0 && isfinite(dtT)) ? inv(2 * G * dtT) : 0.0
+    xx = float(εxx) + float(τxx) * inv2
+    yy = float(εyy) + float(τyy) * inv2
+    xy = float(εxy) + float(τxy) * inv2
+    DII = second_invariant(xx, yy, xy)
+    T = typeof(DII)
+    z = zero(T)
+    η_bg = background_linear_viscosity(comp)
+    Gdt = G * dtT
+    bg = _rsf_zero_tangent(T, isfinite(η_bg) ? T(η_bg) : (Gdt > 0 ? T(Gdt * 1.0e6) : T(1.0e30)))
+    if !(DII > 0) || !isfinite(DII)
+        return bg
+    end
+    args = (; P = T(P), Ω_old = T(Ω), a = T(a), b = T(b), dt = dtT, τII_old = z)
+    τ = _as_float(compute_τII(comp, DII, args))
+    if !isfinite(τ) || τ < 0
+        return bg
+    end
+    η_ve = τ / (2 * DII)
+    η_ve0 = if isfinite(η_bg) && Gdt > 0
+        inv(inv(η_bg) + inv(Gdt))
+    elseif Gdt > 0
+        Gdt
+    else
+        η_bg
+    end
+    if !isfinite(η_ve) || (isfinite(η_ve0) && η_ve >= η_ve0 * (1 - 1.0e-8))
+        return bg
+    end
+    if !(Gdt > 0)
+        η = T(η_ve)
+        dη_dηve = one(T)
+    else
+        inv_c = inv(η_ve) - inv(Gdt)
+        if !(inv_c > 0) || !isfinite(inv_c)
+            return bg
+        end
+        η = T(inv(inv_c))
+        dη_dηve = (η / η_ve)^2
+    end
+    dεdτ = _as_float(dεII_dτII(comp, τ, args))
+    if !(dεdτ > 0) || !isfinite(dεdτ)
+        return _rsf_zero_tangent(T, η)
+    end
+    ∂ε = _rsf_strain_partials(rate_state_element(comp), τ, P, Ω, a, b)
+    dτ_dDII = inv(dεdτ)
+    dη_dDII = dη_dηve * (dτ_dDII / (2 * DII) - τ / (2 * DII^2))
+    dη_scale = dη_dηve / (2 * DII * dεdτ)
+    zz = -xx - yy
+    return _rsf_live_tangent(
+        η,
+        dη_dDII * (xx - zz) / (2 * DII),
+        dη_dDII * (yy - zz) / (2 * DII),
+        dη_dDII * xy / DII,
+        -dη_scale * ∂ε.dP,
+        -dη_scale * ∂ε.dΩ,
+        -dη_scale * ∂ε.da,
+        -dη_scale * ∂ε.db,
+        -dη_scale * ∂ε.dD,
+    )
+end
+
+@generated function rsf_viscosity_tangents_phase(
+        rheology::NTuple{N, AbstractMaterialParamsStruct},
+        ip::Int, εxx, εyy, εxy, τxx, τyy, τxy, P, Ω, a, b, dt,
+    ) where {N}
+    return quote
+        Base.@_inline_meta
+        Base.@nexprs $N i -> begin
+            if ip == i
+                comp = rheology[i].CompositeRheology[1]
+                if has_rate_state_friction(comp)
+                    return rsf_viscosity_tangents(
+                        comp, εxx, εyy, εxy, τxx, τyy, τxy, P, Ω, a, b, dt,
+                    )
+                else
+                    return _rsf_zero_tangent(typeof(float(εxx)), 0.0)
+                end
+            end
+        end
+        return _rsf_zero_tangent(typeof(float(εxx)), 0.0)
+    end
+end
+
+@parallel_indices (i, j) function _rsf_tangent_center!(
+        dεxx, dεyy, dεxy, dP, dΩ, da, db, dD,
+        εxx, εyy, εxy, τxx, τyy, τxy, P,
+        Ω_old, a_eff, b_eff, rsf_mask, phase_center, rheology,
+        dt, P_floor, η_min, η_max,
+    )
+    @inbounds if rsf_mask[i, j] > 0.5
+        ip = _dominant_phase(phase_center, i, j)
+        P_raw = P[i, j]
+        P_use = max(abs(P_raw), P_floor)
+        t = rsf_viscosity_tangents_phase(
+            rheology, ip,
+            εxx[i, j], εyy[i, j], εxy[i, j],
+            τxx[i, j], τyy[i, j], τxy[i, j],
+            P_use, Ω_old[i, j], a_eff[i, j], b_eff[i, j], dt,
+        )
+        if t.active && isfinite(t.η) && t.η > 0 && t.η > η_min && t.η < η_max
+            sgn = abs(P_raw) > P_floor ? sign(P_raw) : zero(P_raw)
+            dεxx[i, j] = t.dεxx
+            dεyy[i, j] = t.dεyy
+            dεxy[i, j] = t.dεxy
+            dP[i, j] = t.dP * sgn
+            dΩ[i, j] = t.dΩ
+            da[i, j] = t.da
+            db[i, j] = t.db
+            dD[i, j] = t.dD
+        end
+    end
+    return nothing
+end
+
+@parallel_indices (i, j) function _rsf_tangent_vertex!(
+        dεxx, dεyy, dεxy, dP, dΩ, da, db, dD,
+        εxx, εyy, εxy, τxx, τyy, τxy, P,
+        Ω_old, a_eff, b_eff, rsf_mask, phase_vertex, rheology,
+        dt, P_floor, η_min, η_max, periodic,
+    )
+    @inbounds if rsf_mask[i, j] > 0.5
+        ip = _dominant_phase(phase_vertex, i, j)
+        Ic = clamped_indices(size(εxx), periodic, i, j)
+        P_raw = av_clamped(P, Ic...)
+        P_use = max(abs(P_raw), P_floor)
+        t = rsf_viscosity_tangents_phase(
+            rheology, ip,
+            av_clamped(εxx, Ic...), av_clamped(εyy, Ic...), εxy[i, j],
+            τxx[i, j], τyy[i, j], τxy[i, j],
+            P_use, Ω_old[i, j], a_eff[i, j], b_eff[i, j], dt,
+        )
+        if t.active && isfinite(t.η) && t.η > 0 && t.η > η_min && t.η < η_max
+            sgn = abs(P_raw) > P_floor ? sign(P_raw) : zero(P_raw)
+            dεxx[i, j] = t.dεxx
+            dεyy[i, j] = t.dεyy
+            dεxy[i, j] = t.dεxy
+            dP[i, j] = t.dP * sgn
+            dΩ[i, j] = t.dΩ
+            da[i, j] = t.da
+            db[i, j] = t.db
+            dD[i, j] = t.dD
+        end
+    end
+    return nothing
+end
+
+"""Derivatives of the rate-and-state viscosity at the frozen forward state, and the parameter sensitivities written after the adjoint converges."""
+struct RSFAdjointTangent{A, Av}
+    dη_εxx::A
+    dη_εyy::A
+    dη_εxy::A
+    dη_P::A
+    dη_Ω::A
+    dη_a::A
+    dη_b::A
+    dη_D::A
+    dΩ::A
+    da::A
+    db::A
+    dη_εxx_v::Av
+    dη_εyy_v::Av
+    dη_εxy_v::Av
+    dη_P_v::Av
+    dη_Ω_v::Av
+    dη_a_v::Av
+    dη_b_v::Av
+    dη_D_v::Av
+    dΩ_v::Av
+    da_v::Av
+    db_v::Av
+    dD::Base.RefValue{Float64}
+    η_scratch::A
+    ηv_scratch::Av
+    mask::A
+    mask_v::Av
+    center::Bool
+    vertex::Bool
+end
+
+function build_rsf_adjoint_tangent(
+        stokes, fields::JustRelax.RateStateArrays, phase_ratios, rheology, dt;
+        viscosity_cutoff = (-Inf, Inf), P_floor = 1.0e3,
+    )
+    ndims(stokes.P) == 2 || return nothing
+    η_min, η_max = viscosity_cutoff
+    ni = size(stokes.P)
+    nv = size(stokes.viscosity.ηv)
+    tangent = RSFAdjointTangent(
+        @zeros(ni...), @zeros(ni...), @zeros(ni...), @zeros(ni...),
+        @zeros(ni...), @zeros(ni...), @zeros(ni...), @zeros(ni...),
+        @zeros(ni...), @zeros(ni...), @zeros(ni...),
+        @zeros(nv...), @zeros(nv...), @zeros(nv...), @zeros(nv...),
+        @zeros(nv...), @zeros(nv...), @zeros(nv...), @zeros(nv...),
+        @zeros(nv...), @zeros(nv...), @zeros(nv...),
+        Ref(0.0),
+        @zeros(ni...), @zeros(nv...),
+        fields.rsf_mask, fields.rsf_mask_v,
+        rsf_do_center(fields), rsf_do_vertex(fields),
+    )
+    if tangent.center
+        shear2center!(stokes.ε)
+        shear2center!(stokes.τ_o)
+        @parallel (@idx ni) _rsf_tangent_center!(
+            tangent.dη_εxx, tangent.dη_εyy, tangent.dη_εxy, tangent.dη_P,
+            tangent.dη_Ω, tangent.dη_a, tangent.dη_b, tangent.dη_D,
+            stokes.ε.xx, stokes.ε.yy, stokes.ε.xy_c,
+            stokes.τ_o.xx, stokes.τ_o.yy, stokes.τ_o.xy_c,
+            stokes.P,
+            fields.Ω_old, fields.a_eff, fields.b_eff, fields.rsf_mask,
+            phase_ratios.center, rheology,
+            dt, P_floor, η_min, η_max,
+        )
+    end
+    if tangent.vertex
+        @parallel (@idx nv) _rsf_tangent_vertex!(
+            tangent.dη_εxx_v, tangent.dη_εyy_v, tangent.dη_εxy_v, tangent.dη_P_v,
+            tangent.dη_Ω_v, tangent.dη_a_v, tangent.dη_b_v, tangent.dη_D_v,
+            stokes.ε.xx, stokes.ε.yy, stokes.ε.xy,
+            stokes.τ_o.xx_v, stokes.τ_o.yy_v, stokes.τ_o.xy,
+            stokes.P,
+            fields.Ω_old_v, fields.a_eff_v, fields.b_eff_v, fields.rsf_mask_v,
+            phase_ratios.vertex, rheology,
+            dt, P_floor, η_min, η_max, periodic_dims(stokes),
+        )
+    end
+    return tangent
+end
+
+build_rsf_adjoint_tangent(stokes, ::Nothing, phase_ratios, rheology, dt; kwargs...) = nothing
+build_rsf_adjoint_tangent(stokes, fields, phase_ratios, rheology, dt; kwargs...) = nothing

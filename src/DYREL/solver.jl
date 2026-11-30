@@ -56,8 +56,10 @@ Solve the Stokes system with the self-tuned dynamic relaxation (DYREL) method.
   updated; needs `stokes_ad` (`AdjointStokesArrays`) as the second argument. 2D, single MPI
   rank; an unconverged forward solve throws an error instead of returning sensitivities.
   Internal velocity Dirichlet nodes (velocity boxes) are constants of the adjoint.
-  Default: `false`. The adjoint differentiates the Stokes residual at the viscosity on the
-  grid. It does not differentiate `Ω` or the GeoParams friction parameters.
+  Default: `false`. With `gp_rsf`, the 2D adjoint also linearizes the series viscosity
+  at the frozen state: strain rate and pressure stay inside the residual, and
+  `stokes_ad.solver.rsf` holds ∂J/∂Ω (and ∂J/∂a, ∂J/∂b, ∂J/∂D). The aging-law update
+  after the step is not differentiated. Inertia is not in the adjoint residual.
 - `observation`, `gradients`, `adjoint_kwargs`: objective, parameter buffers and iteration
   controls of the adjoint solve, as for `solve_VariationalDYREL!`. Default: `nothing`, `(;)`, `(;)`.
 - `η_multiplier`: Optional cell-wise viscosity scaling `(; center, vertex)`, applied right after
@@ -261,8 +263,8 @@ function _solve_DYREL!(
     dt_fs = dt * free_surface
     _inv_dt = (inertia && !isinf(dt) && dt > 0) ? inv(Float64(dt)) : 0.0
     dirichlet_v = velocity_dirichlet_args(flow_bcs, dim)
-    if adjoint && gp_rsf_on
-        @warn "The adjoint differentiates the Stokes residual at the viscosity rate-and-state wrote. It does not differentiate Ω or the GeoParams friction parameters." maxlog = 1
+    if adjoint && gp_rsf_on && !linear_viscosity
+        @warn "The rate-and-state adjoint is the series viscosity at frozen Ω. `linear_viscosity = false` also applies the power-law viscosity tangent on the same points." maxlog = 1
     end
     if adjoint && !iszero(_inv_dt)
         @warn "The adjoint momentum residual omits physical inertia. `inertia = true` affects the forward solve only." maxlog = 1
@@ -559,6 +561,7 @@ function _solve_DYREL!(
             viscosity_cutoff,
             linear_viscosity,
             update_material,
+            gp_rsf,
             adjoint_solver_options(
                 (;
                     pressure_relaxation, iterMax_PH, iterMax_DR, total_iterMax, nout,

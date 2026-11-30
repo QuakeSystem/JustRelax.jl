@@ -32,6 +32,7 @@ function solve_DYREL_adjoint!(
         viscosity_cutoff = (-Inf, Inf),
         linear_viscosity = false,
         update_material = true,
+        gp_rsf = nothing,
         ϵ = nothing,
         penalty_scaling = :local,
         penalty_factor = nothing,
@@ -79,6 +80,10 @@ function solve_DYREL_adjoint!(
     stokes_ad.viscosity.η .= 0
     stokes_ad.viscosity.ηv .= 0
     constitutive_scratch = linear_viscosity ? nothing : implicit_viscosity_scratch(stokes)
+    rsf_tangent = build_rsf_adjoint_tangent(
+        stokes, gp_rsf, phase_ratios, rheology, dt; viscosity_cutoff,
+    )
+    stokes_ad.solver.rsf = rsf_tangent
     if !isnothing(constitutive_scratch)
         compute_constitutive_tangent_amplification!(
             constitutive_scratch, stokes, rheology, phase_ratios,
@@ -125,7 +130,7 @@ function solve_DYREL_adjoint!(
             adjoint_residual!(
                 stokes, stokes_ad, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, _di, ni,
                 dt, λ_relaxation, free_surface, viscosity_cutoff, linear_viscosity,
-                constitutive_scratch; update_material,
+                constitutive_scratch; update_material, rsf_tangent,
             )
             momentum_norms()
         end
@@ -141,7 +146,7 @@ function solve_DYREL_adjoint!(
         adjoint_residual!(
             stokes, stokes_ad, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, _di, ni, dt,
             λ_relaxation, free_surface, viscosity_cutoff, linear_viscosity,
-            constitutive_scratch; update_material,
+            constitutive_scratch; update_material, rsf_tangent,
         )
         @parallel (@idx ni) adjoint_schur_correction!(
             stokes_ad.V.Vx, stokes_ad.V.Vy, stokes_ad.P, dyrel.γ_eff, dyrel.Dx, dyrel.Dy,
@@ -163,7 +168,7 @@ function solve_DYREL_adjoint!(
         adjoint_residual!(
             stokes, stokes_ad, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, _di, ni, dt,
             λ_relaxation, free_surface, viscosity_cutoff, linear_viscosity,
-            constitutive_scratch; update_material,
+            constitutive_scratch; update_material, rsf_tangent,
         )
 
         # Residual check
@@ -234,7 +239,7 @@ function solve_DYREL_adjoint!(
             adjoint_residual!(
                 stokes, stokes_ad, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, _di, ni, dt,
                 λ_relaxation, free_surface, viscosity_cutoff, linear_viscosity,
-                constitutive_scratch; update_material,
+                constitutive_scratch; update_material, rsf_tangent,
             )
 
             @parallel (@idx ni) update_adjoint_V_damping_DR!(
@@ -299,6 +304,7 @@ function solve_DYREL_adjoint!(
     compute_sensitivities!(
         stokes, stokes_ad, ρg, phase_ratios, rheology, _di, ni, λ_relaxation, dt, igg,
         gradients, args; viscosity_cutoff, free_surface, constitutive_scratch, dirichlet,
+        rsf_tangent,
     )
 
     return stokes_ad
@@ -312,6 +318,7 @@ function adjoint_residual!(
         stokes, stokes_ad, ρg, dyrel, flow_bcs, phase_ratios, rheology, args, _di, ni, dt,
         λ_relaxation, free_surface, viscosity_cutoff, linear_viscosity,
         constitutive_scratch; update_material = true, dirichlet = velocity_dirichlet(flow_bcs),
+        rsf_tangent = nothing,
     )
     enzyme_compute_PH_residual_V!(
         stokes, stokes_ad, ρg, _di, ni, rheology, phase_ratios, args;
@@ -319,7 +326,8 @@ function adjoint_residual!(
     )
     enzyme_compute_stress_DYREL!(
         stokes, stokes_ad, rheology, phase_ratios, λ_relaxation, dt, args,
-        viscosity_cutoff, linear_viscosity, constitutive_scratch,
+        viscosity_cutoff, linear_viscosity, constitutive_scratch;
+        rsf_tangent,
     )
     enzyme_compute_∇V_strain_rate_RP!(stokes, stokes_ad, dyrel, rheology, phase_ratios, _di, ni, dt, args)
     enzyme_flow_bcs!(stokes, stokes_ad, flow_bcs)
