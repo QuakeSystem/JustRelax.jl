@@ -43,7 +43,7 @@ files go in `SEAS_BP1_FD_geoparams/`, every 10 steps, with the fields LaMEM
 writes for this benchmark: phase, velocity, j2_dev_stress, j2_strain_rate,
 state_rsf, state_rsf_cell, Vp_rsf, Vp_rsf_cell.
 =#
-const isCUDA = false
+const isCUDA = true
 
 @static if isCUDA
     using CUDA

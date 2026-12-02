@@ -53,7 +53,9 @@ function __init__()
     # Enzyme accumulates shadows atomically on GPU targets. In a function it does not inline,
     # the shadow of a by-reference argument is the caller's stack memory, where PTX has no
     # atomics (CUDA error 717), so Enzyme has to inline everything before differentiating.
-    Enzyme.API.inlineall!(true)
+    if isdefined(@__MODULE__, :Enzyme)
+        Enzyme.API.inlineall!(true)
+    end
     return nothing
 end
 
@@ -76,21 +78,23 @@ function JR2D.apply_geoparams_rsf_viscosity!(
 end
 
 # The forward and adjoint DYREL implementations are separate so Enzyme only has
-# to differentiate pointwise stencil operations.  Load the adjoint path here as
-# well as in the CPU module; backend-specific allocation methods live below.
-include("../../DYREL/adjoint/adjoint_solver_utils.jl")
-include("../../DYREL/adjoint/adjoint_inner_solvers.jl")
-include("../../DYREL/adjoint/Enzyme_pointwise.jl")
-include("../../DYREL/adjoint/Enzyme_kernels.jl")
-include("../../DYREL/adjoint/Enzyme_boundary_kernel.jl")
-include("../../DYREL/adjoint/Enzyme_kernels_VS.jl")
-include("../../DYREL/adjoint/Enzyme_gradients_kernels.jl")
-include("../../DYREL/adjoint/sensitivity_utils.jl")
-include("../../DYREL/adjoint/sensitivities_adjoint.jl")
-include("../../DYREL/adjoint/sensitivities_adjoint_VS.jl")
-include("../../DYREL/adjoint/objective_function.jl")
-include("../../DYREL/adjoint/solver_adjoint.jl")
-include("../../DYREL/adjoint/solver_adjoint_VS.jl")
+# to differentiate pointwise stencil operations. Load the adjoint path only when
+# Enzyme is available; forward runs skip it.
+if enzyme_available
+    include("../../DYREL/adjoint/adjoint_solver_utils.jl")
+    include("../../DYREL/adjoint/adjoint_inner_solvers.jl")
+    include("../../DYREL/adjoint/Enzyme_pointwise.jl")
+    include("../../DYREL/adjoint/Enzyme_kernels.jl")
+    include("../../DYREL/adjoint/Enzyme_boundary_kernel.jl")
+    include("../../DYREL/adjoint/Enzyme_kernels_VS.jl")
+    include("../../DYREL/adjoint/Enzyme_gradients_kernels.jl")
+    include("../../DYREL/adjoint/sensitivity_utils.jl")
+    include("../../DYREL/adjoint/sensitivities_adjoint.jl")
+    include("../../DYREL/adjoint/sensitivities_adjoint_VS.jl")
+    include("../../DYREL/adjoint/objective_function.jl")
+    include("../../DYREL/adjoint/solver_adjoint.jl")
+    include("../../DYREL/adjoint/solver_adjoint_VS.jl")
+end
 
 @parallel_indices (i, j) function _apply_free_surface_diagonal_CUDA!(
         Dy, λmaxVy, ρgy, di_center, dt

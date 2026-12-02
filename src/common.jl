@@ -1,6 +1,15 @@
 using Adapt, MuladdMacro
 import ForwardDiff
-import Enzyme: EnzymeRules, ignore_derivatives
+
+# Enzyme is only needed for adjoint / reverse-mode sensitivities. Forward DYREL
+# runs do not load it. CapReturnMapping only needs these two symbols, so stub them
+# at top level (a nested `module` inside try/catch is a syntax error).
+const enzyme_available = false
+@inline ignore_derivatives(x) = x
+module EnzymeRules
+    # CapReturnMapping extends this with typed methods; the generic fallback is enough for forward.
+    inactive(args...) = nothing
+end
 
 include("types/constructors/stokes.jl")
 export StokesArrays, PTStokesCoeffs
